@@ -1,10 +1,12 @@
 // Verblyx AI desk — Vercel Function.
-// Streams a Grok (xAI) answer, grounded on a fresh Hyperliquid snapshot fetched server-side.
-// Env: XAI_API_KEY (required), XAI_MODEL (optional, default below).
+// Streams a Groq answer, grounded on a fresh Hyperliquid snapshot fetched server-side.
+// Env: GROQ_API_KEY (required), GROQ_MODEL (optional), CHAT_DAILY_LIMIT (optional, default 20),
+//      UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN (or KV_REST_API_URL + KV_REST_API_TOKEN) for a reliable per-user limit.
 
 const HL = 'https://api.hyperliquid.xyz/info';
-const XAI = 'https://api.x.ai/v1/chat/completions';
-const DEFAULT_MODEL = 'grok-4.7';
+const GROQ = 'https://api.groq.com/openai/v1/chat/completions';
+const DEFAULT_MODEL = 'openai/gpt-oss-120b';
+const FALLBACK_MODEL = 'openai/gpt-oss-20b';
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'];
 
 async function hl(body) {
@@ -62,33 +64,64 @@ async function marketContext(coin, interval) {
     last48h_1h: summarize(h1 || []),
     chartInterval: interval,
     recent_chartInterval: tf ? summarize(tf) : null,
-    topByVolume: top.slice(0, 10).map((m) => ({ coin: m.coin, mark: m.mark, change24hPct: m.change24hPct, fundingHourlyPct: m.fundingHourlyPct })),
-    highestFundingTop30: byFunding.slice(0, 4).map((m) => [m.coin, m.fundingHourlyPct]),
-    lowestFundingTop30: byFunding.slice(-4).map((m) => [m.coin, m.fundingHourlyPct]),
+    fundingAnnualizedPct: me ? r2(num(me.c.funding) * 100 * 24 * 365, 1) : null,
   };
 }
 
-const SYSTEM = `You are Verblyx AI, the trading desk assistant inside Verblyx, a conviction market for Hyperliquid perpetuals.
-Verblyx rules: each position is an isolated perp with a hard floor (max loss = margin) and a conviction lock of 1-30 days.
-Conviction score = margin × (1 + 2·ln(1+days)/ln(31)). Closing before the lock ends costs a doubt fee = margin × 8% × (days left / days locked), paid to traders still locked. Being stopped at the floor costs no doubt fee.
+const SYSTEM = `You are Verblyx AI, the market desk inside Verblyx, a live ETH desk built for Robinhood Chain (an Ethereum L2). Verblyx shows ETH live; it does not place orders.
 
 How to answer:
 - Answer in the user's language (French if they write French).
 - Ground every claim in the LIVE DATA block below; quote real numbers (price, levels, funding, OI, % moves). Never invent data you were not given. If data is missing, say so.
-- Be concrete and short: a direct read, then 2-5 bullet tips (levels to watch, invalidation, funding/crowding, sizing vs. floor distance, a sensible lock length).
-- Funding is hourly: positive means longs pay shorts. Annualized ≈ hourly × 24 × 365.
-- When the user's ticket is given, check whether the floor sits inside normal noise (compare floor distance with recent ranges and per-candle volatility) and suggest leverage/lock tweaks.
-- Only Hyperliquid perps exist here. Do not suggest other venues.
-- These are tips, not financial advice: no guarantees, no "sure win". Mention risk briefly, without lecturing. Max ~180 words unless asked for more.`;
+- SHORT AND SIMPLE. Format: one line with the verdict (e.g. "Bias: long."), then at most 3 very short bullets with real numbers (a level to watch, the invalidation, one thing to watch). Plain everyday words, no jargon walls, no headings, no intro, no recap.
+- Funding is hourly on the ETH perpetual used as the data source: positive means longs pay shorts. Annualized ≈ hourly × 24 × 365.
+- Verblyx covers exactly one market: ETH. If asked about another coin, say Verblyx only reads ETH.
+- These are reads, not financial advice: no guarantees, no "sure win". End with a 3-4 word risk reminder at most. Hard limit: 60 words, unless the user explicitly asks for more detail.`;
+
+/* ---- per-user daily limit ---- */
+const LIMIT = Math.max(1, parseInt(process.env.CHAT_DAILY_LIMIT || '20', 10));
+const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
+const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+const mem = globalThis.__vbxQuota || (globalThis.__vbxQuota = new Map()); // fallback: per server instance only
+
+async function hit(id) {
+  const key = `vbx:chat:${new Date().toISOString().slice(0, 10)}:${id}`;
+  if (REDIS_URL && REDIS_TOKEN) {
+    const r = await fetch(`${REDIS_URL}/pipeline`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${REDIS_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify([['INCR', key], ['EXPIRE', key, 90000]]),
+    });
+    const j = await r.json();
+    return Number(j[0].result);
+  }
+  const n = (mem.get(key) || 0) + 1;
+  mem.set(key, n);
+  if (mem.size > 5000) mem.clear();
+  return n;
+}
+async function checkQuota(request, user) {
+  const ip = (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() || request.headers.get('x-real-ip') || 'anon';
+  const ids = ['ip:' + ip];
+  if (/^0x[0-9a-fA-F]{40}$/.test(user || '')) ids.push('w:' + user.toLowerCase());
+  const counts = await Promise.all(ids.map(hit));
+  const used = Math.max(...counts);
+  return { ok: used <= LIMIT, remaining: Math.max(0, LIMIT - used) };
+}
 
 export async function POST(request) {
-  const key = process.env.XAI_API_KEY;
-  if (!key) return new Response('XAI_API_KEY is not set on the server.', { status: 500 });
+  const key = process.env.GROQ_API_KEY;
+  if (!key) return new Response('GROQ_API_KEY is not set on the server.', { status: 500 });
 
   let body;
   try { body = await request.json(); } catch { return new Response('Bad JSON', { status: 400 }); }
 
-  const coin = String(body.coin || 'BTC').replace(/[^A-Za-z0-9:]/g, '').slice(0, 24) || 'BTC';
+  let quota = { ok: true, remaining: LIMIT };
+  try { quota = await checkQuota(request, body.user); } catch { /* limiter down: let the question through */ }
+  const qh = { 'X-Chat-Limit': String(LIMIT), 'X-Chat-Remaining': String(quota.remaining) };
+  if (!quota.ok) return new Response(`Daily limit reached (${LIMIT} questions). It resets at midnight UTC.`, { status: 429, headers: qh });
+
+  const coin = 'ETH'; // Verblyx reads ETH only
   const interval = INTERVALS.includes(body.interval) ? body.interval : '15m';
   const messages = (Array.isArray(body.messages) ? body.messages : [])
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
@@ -97,26 +130,33 @@ export async function POST(request) {
   if (!messages.length || messages[messages.length - 1].role !== 'user') return new Response('No question', { status: 400 });
 
   let live;
-  try { live = await marketContext(coin, interval); } catch (e) { live = { error: 'Hyperliquid data unavailable: ' + e.message }; }
+  try { live = await marketContext(coin, interval); } catch (e) { live = { error: 'ETH data unavailable: ' + e.message }; }
   const clamp = (o) => JSON.stringify(o ?? null).slice(0, 3000);
-  const ctx = `LIVE DATA (Hyperliquid, fetched just now)\n${JSON.stringify(live)}\n\nUSER TICKET (not yet opened, paper mode)\n${clamp(body.ticket)}\n\nUSER OPEN POSITIONS (paper)\n${clamp(body.positions)}`;
+  const ctx = `LIVE DATA (ETH perpetual market feed, fetched just now)\n${JSON.stringify(live)}`;
 
-  const upstream = await fetch(XAI, {
+  const call = (model) => fetch(GROQ, {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: process.env.XAI_MODEL || DEFAULT_MODEL,
+      model,
+      max_completion_tokens: 900,
       stream: true,
       temperature: 0.4,
+      // gpt-oss models think before answering; keep it short so replies stay fast
+      ...(model.startsWith('openai/gpt-oss') ? { reasoning_effort: 'low' } : {}),
       messages: [{ role: 'system', content: SYSTEM }, { role: 'system', content: ctx }, ...messages],
     }),
   });
+  const wanted = process.env.GROQ_MODEL || DEFAULT_MODEL;
+  let upstream = await call(wanted);
+  // model retired or not available on this key: fall back to a model Groq keeps on the free tier
+  if (upstream.status === 404 && wanted !== FALLBACK_MODEL) upstream = await call(FALLBACK_MODEL);
   if (!upstream.ok || !upstream.body) {
     const t = await upstream.text().catch(() => '');
-    return new Response(`xAI error ${upstream.status}: ${t.slice(0, 300)}`, { status: 502 });
+    return new Response(upstream.status === 429 ? 'The free AI tier is busy right now, try again in a minute.' : `Groq error ${upstream.status}: ${t.slice(0, 300)}`, { status: 502, headers: qh });
   }
 
-  // Turn xAI's SSE stream into a plain text stream for the browser.
+  // Turn Groq's SSE stream into a plain text stream for the browser.
   const enc = new TextEncoder(), dec = new TextDecoder();
   let buf = '';
   const stream = new ReadableStream({
@@ -146,5 +186,5 @@ export async function POST(request) {
       controller.close();
     },
   });
-  return new Response(stream, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+  return new Response(stream, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', ...qh } });
 }
